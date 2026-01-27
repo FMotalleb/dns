@@ -135,7 +135,8 @@ func BenchmarkSeq(b *testing.B) {
 			b.ResetTimer()
 
 			for i := 0; i < b.N; i++ {
-				for range seq {
+				for el := range seq {
+					_ = el
 				}
 			}
 		})
