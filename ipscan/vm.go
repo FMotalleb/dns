@@ -2,9 +2,11 @@ package ipscan
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
+	"iter"
 	"net"
 	"sort"
 	"strconv"
@@ -16,10 +18,10 @@ import (
 // 1. Core Definitions & Interfaces
 // ============================================================================
 
-// Properties represents a parsed configuration: group -> key -> value
-// Example: expect.status=200 -> map["expect"]["status"] = "200"
-// Example: port=80 -> map[""]["port"] = "80"
+// Example: port=80 -> map[""]["port"] = "80".
 type Properties map[string]map[string]string
+
+const keyValSize = 2
 
 // parseProperties parses raw tokenized args into a hierarchical map.
 // Allocations here are fine (Compilation Phase).
@@ -28,8 +30,8 @@ func parseProperties(args [][]byte) (Properties, error) {
 
 	for _, arg := range args {
 		// Split key=value
-		parts := bytes.SplitN(arg, []byte{'='}, 2)
-		if len(parts) != 2 {
+		parts := bytes.SplitN(arg, []byte{'='}, keyValSize)
+		if len(parts) != keyValSize {
 			return nil, errors.New("invalid syntax: " + string(arg))
 		}
 
@@ -54,7 +56,7 @@ func parseProperties(args [][]byte) (Properties, error) {
 	return p, nil
 }
 
-// Helpers for extracting typed values
+// Helpers for extracting typed values.
 func (p Properties) GetString(group, key string) (string, bool) {
 	if g, ok := p[group]; ok {
 		if v, ok := g[key]; ok {
@@ -62,6 +64,15 @@ func (p Properties) GetString(group, key string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func (p Properties) GetBool(group, key string) (bool, error) {
+	if g, ok := p[group]; ok {
+		if v, ok := g[key]; ok {
+			return strconv.ParseBool(v)
+		}
+	}
+	return false, nil
 }
 
 func (p Properties) GetInt(group, key string) (int, error) {
@@ -89,7 +100,7 @@ func (p Properties) GetDuration(group, key string) (time.Duration, error) {
 	return time.ParseDuration(str)
 }
 
-// CompileHeaders creates a pre-formatted byte block for all "header.*" keys
+// CompileHeaders creates a pre-formatted byte block for all "header.*" keys.
 func (p Properties) CompileHeaders(defaultHost string) []byte {
 	var b bytes.Buffer
 
@@ -101,13 +112,7 @@ func (p Properties) CompileHeaders(defaultHost string) []byte {
 
 	// Handle Host header specially (must be present)
 	if _, ok := headers["host"]; !ok {
-		if defaultHost != "" {
-			// If we can determine a default host (e.g., SNI), use it.
-			// Otherwise, runtime will default to IP.
-			// Here we store a placeholder if needed, but usually we just
-			// let the runtime handle the IP-based host if this is missing.
-			// For this logic, we will write explicit headers.
-		}
+		headers["host"] = defaultHost
 	}
 
 	// Sort keys for deterministic compilation
@@ -150,6 +155,7 @@ type Program []Instruction
 // IPIterator abstracts the source of IPv4 addresses.
 type IPIterator interface {
 	Next() (net.IP, bool)
+	Seq() iter.Seq[net.IP]
 }
 
 // Result captures the outcome of a probe execution.
@@ -203,15 +209,16 @@ func (c *Compiler) Compile(input []byte) (Program, error) {
 		var err error
 
 		// Direct byte comparison dispatch (No maps)
-		if bytes.Equal(cmd, []byte("tcp.connect")) {
+		switch {
+		case bytes.Equal(cmd, []byte("tcp.connect")):
 			instr, err = parseTCPConnect(args)
-		} else if bytes.Equal(cmd, []byte("tls.connect")) {
+		case bytes.Equal(cmd, []byte("tls.connect")):
 			instr, err = parseTLSConnect(args)
-		} else if bytes.Equal(cmd, []byte("http.get")) {
+		case bytes.Equal(cmd, []byte("http.get")):
 			instr, err = parseHTTPGet(args)
-		} else if bytes.Equal(cmd, []byte("tls.http.get")) {
+		case bytes.Equal(cmd, []byte("tls.http.get")):
 			instr, err = parseTLSHTTPGet(args)
-		} else {
+		default:
 			return nil, &ProbeError{Index: i, Reason: "unknown command: " + string(cmd)}
 		}
 
@@ -224,7 +231,7 @@ func (c *Compiler) Compile(input []byte) (Program, error) {
 	return program, nil
 }
 
-// splitTokens tokenizes by space/tab without allocating new strings (returns slices of original)
+// splitTokens tokenizes by space/tab without allocating new strings (returns slices of original).
 func splitTokens(line []byte) [][]byte {
 	var tokens [][]byte
 	start := -1
@@ -243,38 +250,11 @@ func splitTokens(line []byte) [][]byte {
 	return tokens
 }
 
-// Helper to parse "key=value" arguments
-func parseArgs(args [][]byte) (map[string][]byte, error) {
-	m := make(map[string][]byte) // Map allowed during compilation only
-	for _, arg := range args {
-		parts := bytes.SplitN(arg, []byte{'='}, 2)
-		if len(parts) != 2 {
-			return nil, errors.New("invalid argument format (expected key=value)")
-		}
-		m[string(parts[0])] = parts[1]
-	}
-	return m, nil
-}
-
-// Primitive Parsers
-func parseUint16(b []byte) (uint16, error) {
-	val, err := strconv.ParseUint(string(b), 10, 16)
-	return uint16(val), err
-}
-
-func parseDuration(b []byte) (time.Duration, error) {
-	return time.ParseDuration(string(b))
-}
-
-func parseInt(b []byte) (int, error) {
-	return strconv.Atoi(string(b))
-}
-
 // ============================================================================
 // 3. Instruction Set Implementation
 // ============================================================================
 
-// --- 1. TCP Connect ---
+// --- 1. TCP Connect ---.
 type TCPConnect struct {
 	Port    uint16
 	Timeout time.Duration
@@ -291,7 +271,8 @@ func parseTCPConnect(args [][]byte) (Instruction, error) {
 		return nil, err
 	}
 	if t.Timeout, err = p.GetDuration("", "timeout"); err != nil {
-		return nil, err
+		t.Timeout = time.Second
+		// return nil, err
 	}
 
 	return t, nil
@@ -315,10 +296,11 @@ func (t *TCPConnect) Execute(ctx *Context) error {
 
 func (t *TCPConnect) String() string { return "tcp.connect" }
 
-// --- 2. TLS Connect ---
+// --- 2. TLS Connect ---.
 type TLSConnect struct {
 	Port    uint16
 	SNI     string
+	Verify  bool
 	Timeout time.Duration
 }
 
@@ -330,15 +312,21 @@ func parseTLSConnect(args [][]byte) (Instruction, error) {
 
 	t := &TLSConnect{}
 	if t.Port, err = p.GetUint16("", "port"); err != nil {
-		return nil, err
+		t.Port = 443
+		// return nil, err
 	}
 	if t.Timeout, err = p.GetDuration("", "timeout"); err != nil {
-		return nil, err
+		t.Timeout = time.Second
+		// return nil, err
 	}
 
 	// Optional params
 	if sni, ok := p.GetString("", "sni"); ok {
 		t.SNI = sni
+	}
+
+	if verify, err := p.GetBool("", "verify"); err == nil {
+		t.Verify = verify
 	}
 
 	return t, nil
@@ -356,13 +344,17 @@ func (t *TLSConnect) Execute(ctx *Context) error {
 
 	tlsConfig := &tls.Config{
 		ServerName:         t.SNI,
-		InsecureSkipVerify: true, // "Certificate verification may be disabled" implies lax default or option. We assume lax for probing.
+		InsecureSkipVerify: t.Verify,
 	}
 
 	tlsConn := tls.Client(conn, tlsConfig)
 
 	// Set deadline for handshake
-	tlsConn.SetDeadline(time.Now().Add(t.Timeout))
+	if err := tlsConn.SetDeadline(time.Now().Add(t.Timeout)); err != nil {
+		conn.Close()
+		return err
+	}
+
 	if err := tlsConn.Handshake(); err != nil {
 		conn.Close()
 		return err
@@ -376,11 +368,12 @@ func (t *TLSConnect) Execute(ctx *Context) error {
 
 func (t *TLSConnect) String() string { return "tls.connect" }
 
-// --- 3. HTTP GET (Plain) ---
+// --- 3. HTTP GET (Plain) ---.
 type HTTPGet struct {
 	Port        uint16
 	Path        string
 	Expect      int
+	Timeout     time.Duration
 	HeaderBytes []byte // Pre-formatted "Key: Value\r\n..."
 }
 
@@ -391,22 +384,23 @@ func parseHTTPGet(args [][]byte) (Instruction, error) {
 	}
 
 	h := &HTTPGet{}
-
+	var ok bool
 	// Standard fields
 	if h.Port, err = p.GetUint16("", "port"); err != nil {
-		return nil, err
+		// return nil, err
+		h.Port = 80
 	}
-	if path, ok := p.GetString("", "path"); ok {
-		h.Path = path
-	} else {
-		return nil, errors.New("missing path")
+	if h.Path, ok = p.GetString("", "path"); !ok {
+		h.Path = "/"
 	}
 
-	// Flexible Expectation: p["expect"]["status"]
-	if status, err := p.GetInt("expect", "status"); err == nil {
-		h.Expect = status
-	} else {
-		return nil, errors.New("missing expect.status")
+	if h.Expect, err = p.GetInt("expect", "status"); err != nil {
+		h.Expect = 200
+	}
+
+	if h.Timeout, err = p.GetDuration("", "timeout"); err != nil {
+		// return nil, err
+		h.Timeout = time.Second
 	}
 
 	// Flexible Headers: p["header"]["..."]
@@ -418,22 +412,22 @@ func parseHTTPGet(args [][]byte) (Instruction, error) {
 
 func (h *HTTPGet) Execute(ctx *Context) error {
 	addr := net.JoinHostPort(ctx.IP.String(), strconv.Itoa(int(h.Port)))
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	conn, err := net.DialTimeout("tcp", addr, h.Timeout)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	return performHTTPExchange(conn, h.Path, ctx.IP.String(), h.Expect, h.HeaderBytes, &ctx.Buf)
+	return performHTTPExchange(conn, h.Path, ctx.IP.String(), h.Expect, h.HeaderBytes, h.Timeout, &ctx.Buf)
 }
 
 func (h *HTTPGet) String() string { return "http.get" }
 
-// --- 4. HTTP GET over TLS ---
+// --- 4. HTTP GET over TLS ---.
 type TLSHTTPGet struct {
-	Path   string
-	Expect int
-
+	Path        string
+	Expect      int
+	Timeout     time.Duration
 	HeaderBytes []byte // Pre-formatted "Key: Value\r\n..."
 }
 
@@ -443,19 +437,19 @@ func parseTLSHTTPGet(args [][]byte) (Instruction, error) {
 		return nil, err
 	}
 	t := &TLSHTTPGet{}
-
-	if v, ok := p.GetString("", "path"); ok {
-		t.Path = string(v)
-	} else {
-		return nil, errors.New("missing path")
+	var ok bool
+	if t.Path, ok = p.GetString("", "path"); !ok {
+		t.Path = "/"
 	}
 
-	if v, err := p.GetInt("expect", "status"); err == nil {
-		t.Expect = v
-	} else {
-		return nil, errors.New("missing expect.status")
+	if t.Expect, err = p.GetInt("expect", "status"); err != nil {
+		t.Expect = 200
 	}
 
+	if t.Timeout, err = p.GetDuration("", "timeout"); err != nil {
+		// return nil, err
+		t.Timeout = time.Second
+	}
 	// Flexible Headers: p["header"]["..."]
 	// We pre-compile them into bytes to avoid map lookups at runtime.
 	t.HeaderBytes = p.CompileHeaders("")
@@ -468,7 +462,7 @@ func (t *TLSHTTPGet) Execute(ctx *Context) error {
 		return errors.New("precondition failed: no active tls connection")
 	}
 	// Reuse existing TLS connection
-	return performHTTPExchange(ctx.TLSConn, t.Path, ctx.IP.String(), t.Expect, t.HeaderBytes, &ctx.Buf)
+	return performHTTPExchange(ctx.TLSConn, t.Path, ctx.IP.String(), t.Expect, t.HeaderBytes, t.Timeout, &ctx.Buf)
 }
 
 func (t *TLSHTTPGet) String() string { return "tls.http.get" }
@@ -476,12 +470,16 @@ func (t *TLSHTTPGet) String() string { return "tls.http.get" }
 // ============================================================================
 // 4. Runtime Helpers (Low-Level HTTP)
 // ============================================================================
+const statusShiftFactor = 10
 
 // performHTTPExchange executes a raw HTTP/1.0 request to avoid net/http allocations
 // and overhead. It uses the Context's buffer.
-func performHTTPExchange(conn net.Conn, path, ip string, expect int, extraHeaders []byte, buf *[4096]byte) error {
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-
+func performHTTPExchange(conn net.Conn, path, ip string, expect int, extraHeaders []byte, timeout time.Duration, buf *[4096]byte) error {
+	// Set deadline for handshake
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		conn.Close()
+		return err
+	}
 	// Construct Request: GET <path> HTTP/1.0\r\n
 	b := buf[:0]
 	b = append(b, "GET "...)
@@ -515,7 +513,7 @@ func performHTTPExchange(conn net.Conn, path, ip string, expect int, extraHeader
 
 	// Read Response
 	n, err := conn.Read(buf[:])
-	if err != nil && err != io.EOF {
+	if err != nil && errors.Is(err, io.EOF) {
 		return err
 	}
 	response := buf[:n]
@@ -536,7 +534,7 @@ func performHTTPExchange(conn net.Conn, path, ip string, expect int, extraHeader
 		if c < '0' || c > '9' {
 			return errors.New("invalid status code bytes")
 		}
-		statusCode = statusCode*10 + int(c-'0')
+		statusCode = statusCode*statusShiftFactor + int(c-'0')
 	}
 
 	if statusCode != expect {
@@ -564,24 +562,14 @@ func New(src []byte) (*VM, error) {
 	return &VM{program: prog}, nil
 }
 
-func (vm *VM) Run(ipIterator IPIterator) <-chan Result {
-	results := make(chan Result)
-
-	go func() {
-		defer close(results)
-		for {
-			ip, ok := ipIterator.Next()
-			if ip == nil || !ok {
-				break
-			}
-
-			// Execute for this IP
-			res := vm.executeIP(ip)
-			results <- res
+func (vm *VM) Run(ctx context.Context, ipIterator IPIterator, callback func(Result)) {
+	for ip := range ipIterator.Seq() {
+		if ctx.Err() != nil {
+			break
 		}
-	}()
-
-	return results
+		res := vm.executeIP(ip)
+		callback(res)
+	}
 }
 
 func (vm *VM) executeIP(ip net.IP) Result {
