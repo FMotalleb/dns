@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"iter"
+	"math/rand/v2"
 	"net"
 )
 
@@ -73,6 +74,39 @@ func (it *Iterator) Seq() iter.Seq[net.IP] {
 	}
 }
 
+// SeqSampled returns an iter.Seq that yields IPs with a given probability [0.0, 1.0]
+// and stops after 'limit' items have been yielded.
+func (it *Iterator) SeqSampled(probability float64, limit int) iter.Seq[net.IP] {
+	return func(yield func(net.IP) bool) {
+		it.Reset()
+		count := 0
+
+		for {
+			// 1. Check if we've reached the user-defined limit
+			if limit > 0 && count >= limit {
+				return
+			}
+
+			ip, ok := it.Next()
+			if !ok {
+				return
+			}
+
+			// 2. Probabilistic filter
+			// rand.Float64() returns a value in [0.0, 1.0)
+			if rand.Float64() >= probability {
+				continue
+			}
+
+			// 3. Yield and check if the caller wants to stop early (e.g., a 'break')
+			if !yield(ip) {
+				return
+			}
+
+			count++
+		}
+	}
+}
 func (it *Iterator) first() uint32 {
 	// last & mask = start of CIDR.
 	// This is a fixed O(1) operation (~0.3ns).

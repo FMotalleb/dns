@@ -562,8 +562,8 @@ func New(src []byte) (*VM, error) {
 	return &VM{program: prog}, nil
 }
 
-func (vm *VM) Run(ctx context.Context, ipIterator IPIterator, callback func(Result)) {
-	for ip := range ipIterator.Seq() {
+func (vm *VM) Run(ctx context.Context, ipSeq iter.Seq[net.IP], callback func(Result)) {
+	for ip := range ipSeq {
 		if ctx.Err() != nil {
 			break
 		}
