@@ -31,11 +31,7 @@ func main() {
 		it, _ := ipscan.NewIPv4CIDR(r)
 		iters = append(iters, it)
 	}
-	// iterator1, _ := ipscan.NewIPv4CIDR("188.114.96.5/24")
-	// iterator2, _ := ipscan.NewIPv4CIDR("103.31.4.0/22")
-	// iterator3, _ := ipscan.NewIPv4CIDR("197.234.240.0/22")
 
-	// iterator.Reset()
 	dsl := []byte(`
 # TCP reachability
 # tcp.connect port=443 timeout=300ms
@@ -46,6 +42,7 @@ func main() {
 
 # HTTP probe
 http.get port=80 header.host=cp.cloudflare.com timeout=500ms path=/ expect.status=204
+
 `)
 
 	vm, err := ipscan.New(dsl)
@@ -54,17 +51,20 @@ http.get port=80 header.host=cp.cloudflare.com timeout=500ms path=/ expect.statu
 	}
 
 	wg := new(sync.WaitGroup)
+	const probability = 0.01
+	const maxIPs = 30
 	for _, i := range iters {
 		wg.Go(func() {
-			vm.Run(context.Background(), i.SeqSampled(0.01, 30), func(res ipscan.Result) {
-				if res.Success {
-					println("Probe SUCCESS:", res.IP.String())
-				} else {
-					println("Probe FAILED:", res.IP.String(), "->", res.Error.Error())
-				}
-			})
+			vm.Run(
+				context.Background(),
+				i.SeqSampled(probability, maxIPs),
+				func(res ipscan.Result) {
+					if res.Success {
+						println("Probe SUCCESS:", res.IP.String())
+					}
+				},
+			)
 		})
 	}
 	wg.Wait()
-
 }
